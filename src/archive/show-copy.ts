@@ -27,7 +27,7 @@ function validateStation(station:string) {
 
 function inspect(item:ShowItem) {
   const opened=reopenReceipt(item.receipt);
-  const view=resolveInspections(opened.intake,opened.plan,opened.outcome,item.notes);
+  const view=resolveInspections(opened.intake,opened.plan,opened.outcome,item.notes,opened.temporary);
   return {station:validateStation(item.station),edition:opened.plan.edition,receipt:opened.receipt,view};
 }
 

@@ -1,12 +1,18 @@
 import { createHash } from 'node:crypto';
 import { assemblyPlan, readBoard, type Board } from '../desk/assembly.js';
 import { acceptDeliveries, LAYERS, MAX_DELIVERIES, MAX_SOURCE_BYTES, type Envelope } from '../desk/intake.js';
+import type { Assembly } from '../desk/assembly.js';
+import type { Intake } from '../desk/intake.js';
 import { verifyTryout, type Tryout } from '../desk/trials.js';
+import { planBorrowing, type BorrowRecord, type Permit } from '../desk/borrowing.js';
 
 const MAGIC = Buffer.from('KRC1');
+const REHEARSAL_MAGIC = Buffer.from('KRR1');
 const HASH = 32;
 const MAX_METADATA = 180 * 1024;
 const MAX_RECEIPT = MAX_SOURCE_BYTES + MAX_METADATA + MAX_DELIVERIES * 80 + 128;
+
+export type ReceiptKind = 'display' | 'rehearsal';
 
 class Reader {
   private offset = 0;
@@ -81,19 +87,45 @@ export function review(board: Board, inputs: Envelope[], participant: string, ac
   return {board:canonical, intake, plan, outcome:verifyTryout(plan,participant,actions)};
 }
 
+function seal(magic: Buffer, document: unknown, inputs: readonly Envelope[]) {
+  const meta = encodeDocument(document);
+  const parts = [...inputs].sort(compareInputs).map(bookedEnvelope);
+  const body = Buffer.concat([magic,numberBuffer(meta.length,4),meta,
+    numberBuffer(parts.length,2),...parts]);
+  if (body.length + HASH > MAX_RECEIPT) {
+    throw new RangeError('凭据过大');
+  }
+  return Buffer.concat([body,digest(body)]);
+}
+
 export function issueReceipt(board: Board, inputs: Envelope[], participant: string, actions: Tryout[]) {
   const verdict = review(board,inputs,participant,actions);
   if (!verdict.outcome.confirmed) {
     throw new RangeError('未通过试贴与逐件复检，不能签发完整凭据');
   }
-  const meta = encodeDocument({board:verdict.board,participant,actions:verdict.outcome.accepted,
-    determination:verdict.outcome.fingerprint});
-  const parts = [...inputs].sort(compareInputs).map(bookedEnvelope);
-  const body = Buffer.concat([MAGIC,numberBuffer(meta.length,4),meta,numberBuffer(parts.length,2),...parts]);
-  if (body.length + HASH > MAX_RECEIPT) {
-    throw new RangeError('凭据过大');
+  return seal(MAGIC, {board:verdict.board,participant,actions:verdict.outcome.accepted,
+    determination:verdict.outcome.fingerprint}, inputs);
+}
+
+/**
+ * Sign a rehearsal receipt. It keeps the permit and the actual source originals
+ * it borrowed, so the trial stays auditable after the new edition arrives. The
+ * receipt is explicitly temporary and never carries display qualification on
+ * its own.
+ */
+export function issueRehearsalReceipt(board: Board, inputs: Envelope[], participant: string,
+  permit: Permit, actions: Tryout[]) {
+  const view = planBorrowing(board,inputs,permit,participant);
+  const outcome = verifyTryout(view.plan,participant,actions);
+  if (!outcome.confirmed) {
+    throw new RangeError('未通过借用排练与逐件复核，不能签发排练凭据');
   }
-  return Buffer.concat([body,digest(body)]);
+  if (!view.borrowed.length) {
+    throw new RangeError('本轮没有实际借用任何原件，应签发正式凭据');
+  }
+  return seal(REHEARSAL_MAGIC, {board:readBoard(board), participant,
+    actions:outcome.accepted, determination:outcome.fingerprint,
+    permit:view.permit, borrowed:view.borrowed, source:view.permit.source}, inputs);
 }
 
 function readInputs(r: Reader) {
@@ -127,7 +159,21 @@ function readInputs(r: Reader) {
   return result;
 }
 
-export function reopenReceipt(file: Buffer) {
+export interface OpenedReceipt {
+  board: Board;
+  intake: Intake;
+  plan: Assembly;
+  outcome: ReturnType<typeof verifyTryout>;
+  participant: string;
+  receipt: string;
+  kind: ReceiptKind;
+  temporary: boolean;
+  permit: Permit | null;
+  borrowed: BorrowRecord[];
+  actions: Tryout[];
+}
+
+export function reopenReceipt(file: Buffer): OpenedReceipt {
   if (file.length < MAGIC.length+HASH || file.length > MAX_RECEIPT) {
     throw new RangeError('凭据字节数超出允许范围');
   }
@@ -136,7 +182,9 @@ export function reopenReceipt(file: Buffer) {
     throw new RangeError('凭据整体摘要不匹配');
   }
   const r = new Reader(content);
-  if (!r.take(MAGIC.length).equals(MAGIC)) {
+  const magic = r.take(4);
+  const rehearsal = magic.equals(REHEARSAL_MAGIC);
+  if (!rehearsal && !magic.equals(MAGIC)) {
     throw new RangeError('凭据类型不受支持');
   }
   const size = r.word();
@@ -146,9 +194,35 @@ export function reopenReceipt(file: Buffer) {
   const document = decodeDocument(r.take(size));
   const sources = readInputs(r);
   r.end();
+  const fingerprint = digest(file).toString('hex');
+  if (rehearsal) {
+    if (!document.permit || typeof document.permit !== 'object') {
+      throw new RangeError('排练凭据缺少借用许可');
+    }
+    if (!Array.isArray(document.borrowed)) {
+      throw new RangeError('排练凭据缺少实际借用记录');
+    }
+    const view = planBorrowing(document.board,sources,document.permit,document.participant);
+    const outcome = verifyTryout(view.plan,document.participant,document.actions);
+    if (!outcome.confirmed || outcome.fingerprint !== document.determination) {
+      throw new RangeError('复算结论与排练签发记录不一致');
+    }
+    if (view.permit.source !== document.source) {
+      throw new RangeError('排练凭据的来源版号与许可不一致');
+    }
+    if (JSON.stringify(view.borrowed) !== JSON.stringify(document.borrowed)) {
+      throw new RangeError('排练实际借用的原件与签发记录不一致');
+    }
+    return {board:readBoard(document.board),
+      intake:view.intake, plan:view.plan, outcome, participant:document.participant,
+      receipt:fingerprint, kind:'rehearsal', temporary:true, permit:view.permit,
+      borrowed:view.borrowed, actions:document.actions};
+  }
   const verdict = review(document.board,sources,document.participant,document.actions);
   if (!verdict.outcome.confirmed || verdict.outcome.fingerprint !== document.determination) {
     throw new RangeError('复算结论与签发记录不一致');
   }
-  return {...verdict, participant:document.participant, receipt:digest(file).toString('hex')};
+  return {board:verdict.board, intake:verdict.intake, plan:verdict.plan,
+    outcome:verdict.outcome, participant:document.participant, receipt:fingerprint,
+    kind:'display', temporary:false, permit:null, borrowed:[], actions:document.actions};
 }

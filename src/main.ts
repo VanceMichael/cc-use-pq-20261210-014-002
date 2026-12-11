@@ -1,7 +1,11 @@
 import { pathToFileURL } from 'node:url';
-import { issueReceipt, reopenReceipt, review } from './archive/kit-receipt.js';
+import { issueReceipt, issueRehearsalReceipt, reopenReceipt, review } from './archive/kit-receipt.js';
 import { exportShow,openShow } from './archive/show-copy.js';
 import { openLot,packLot,MAX_LOT } from './archive/delivery-lot.js';
+import {
+  borrowReport,ledgerRows,promote,rebindActions,planBorrowing,
+  type RehearsalRecord,
+} from './desk/borrowing.js';
 import { collectVisible,inspectEditionChange } from './desk/edition-review.js';
 import { reworkList } from './desk/diagnostics.js';
 import { resolveInspections } from './desk/reinspection.js';
@@ -9,6 +13,7 @@ import { pickSurface,surveySurface } from './desk/surface.js';
 import { assemblyPlan } from './desk/assembly.js';
 import { attendance, compareEditions, sceneOf } from './desk/inspection.js';
 import { acceptDeliveries, MAX_DELIVERIES, MAX_SOURCE_BYTES, type Envelope } from './desk/intake.js';
+import { verifyTryout } from './desk/trials.js';
 import { installResult, readJSON, readLocal } from './io.js';
 import { openSheet, packSheet } from './sheet.js';
 
@@ -31,6 +36,12 @@ const USAGE = [
   'receive-show FILE [STATION]',
   'review-change BEFORE_RECEIPT AFTER_RECEIPT CHECKPOINTS',
   'coverage RECEIPT REGIONS',
+  'borrow BOARD ARRIVALS PERMIT PARTICIPANT',
+  'rehearse BOARD ARRIVALS PERMIT PARTICIPANT ACTIONS',
+  'issue-rehearsal BOARD ARRIVALS PERMIT PARTICIPANT ACTIONS DESTINATION',
+  'promote RECEIPT ARRIVALS',
+  'rebind RECEIPT ARRIVALS PARTICIPANT DESTINATION',
+  'ledger RECEIPT...',
 ];
 
 async function access(path: string) {
@@ -91,6 +102,75 @@ export async function dispatch(name: string | undefined, args: string[]) {
     await installResult(args[4]!,raw);
     return {bytes:raw.length};
   }
+  if (name==='borrow') {
+    count(args,4);
+    return borrowReport(await readJSON(args[0]!),await access(args[1]!),await readJSON(args[2]!),args[3]!);
+  }
+  if (name==='rehearse') {
+    count(args,5);
+    const board=await readJSON(args[0]!);
+    const input=await access(args[1]!);
+    const permit=await readJSON(args[2]!);
+    const actions=await readJSON(args[4]!);
+    const view=planBorrowing(board,input,permit,args[3]!);
+    return {report:borrowReport(board,input,permit,args[3]!),
+      outcome:verifyTryout(view.plan,args[3]!,actions)};
+  }
+  if (name==='issue-rehearsal') {
+    count(args,6);
+    const board=await readJSON(args[0]!);
+    const input=await access(args[1]!);
+    const permit=await readJSON(args[2]!);
+    const actions=await readJSON(args[4]!);
+    const raw=issueRehearsalReceipt(board,input,args[3]!,permit,actions);
+    await installResult(args[5]!,raw);
+    return {bytes:raw.length};
+  }
+  if (name==='promote') {
+    count(args,2);
+    const opened=reopenReceipt(await readLocal(args[0]!,1_200_000));
+    if (opened.kind!=='rehearsal' || !opened.permit) {
+      throw new RangeError('只有借用排练凭据可以用于临时结果晋升');
+    }
+    const record:RehearsalRecord={edition:opened.plan.edition,participant:opened.participant,
+      permit:opened.permit,board:opened.board,intake:opened.intake,plan:opened.plan,
+      borrowed:opened.borrowed,actions:opened.actions,receipt:opened.receipt};
+    return promote(record,await access(args[1]!));
+  }
+  if (name==='rebind') {
+    count(args,4);
+    const opened=reopenReceipt(await readLocal(args[0]!,1_200_000));
+    if (opened.kind!=='rehearsal' || !opened.permit) {
+      throw new RangeError('只有借用排练凭据可以改用新版原件');
+    }
+    const input=await access(args[1]!);
+    const record:RehearsalRecord={edition:opened.plan.edition,participant:opened.participant,
+      permit:opened.permit,board:opened.board,intake:opened.intake,plan:opened.plan,
+      borrowed:opened.borrowed,actions:opened.actions,receipt:opened.receipt};
+    const verdict=promote(record,input);
+    if (!verdict.displayEligible) {
+      throw new RangeError('新版支撑或实际来件尚未通过复核，不能转为正式凭据');
+    }
+    const official=assemblyPlan(acceptDeliveries(input,opened.plan.edition),opened.board);
+    const actions=rebindActions(record,official);
+    const raw=issueReceipt(opened.board,input,args[2]!,actions);
+    await installResult(args[3]!,raw);
+    return {bytes:raw.length,promoted:verdict};
+  }
+  if (name==='ledger') {
+    if (args.length<1 || args.length>8) {
+      throw new RangeError('台账核对需要一至八份凭据');
+    }
+    const records=[];
+    for (const path of args) {
+      const opened=reopenReceipt(await readLocal(path,1_200_000));
+      records.push({edition:opened.plan.edition,participant:opened.participant,
+        receipt:opened.receipt,intake:opened.intake,plan:opened.plan,
+        borrowed:opened.borrowed,permit:opened.permit,
+        trial:opened.outcome.accepted});
+    }
+    return ledgerRows(records);
+  }
   if (name==='pack-lot') {
     count(args,2);
     const raw=packLot(await access(args[0]!));
@@ -105,7 +185,8 @@ export async function dispatch(name: string | undefined, args: string[]) {
   if (name==='reinspect') {
     count(args,2);
     const opened=reopenReceipt(await readLocal(args[0]!,1_200_000));
-    return resolveInspections(opened.intake,opened.plan,opened.outcome,await readJSON(args[1]!));
+    return resolveInspections(opened.intake,opened.plan,opened.outcome,await readJSON(args[1]!),
+      opened.temporary);
   }
   if (name==='send-show') {
     count(args,2);

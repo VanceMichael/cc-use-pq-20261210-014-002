@@ -113,7 +113,8 @@ function resolveGroup(notes:InspectionNote[], checked:Tryout|undefined) {
   return {state:'cleared' as const,id:current[0]!.id,problems:[]};
 }
 
-export function resolveInspections(intake:Intake, plan:Assembly, outcome:Outcome, notes:InspectionNote[]) {
+export function resolveInspections(intake:Intake, plan:Assembly, outcome:Outcome, notes:InspectionNote[],
+  temporary=false) {
   if (intake.edition!==plan.edition) {
     throw new RangeError('不能合并不同版的清点与试贴结果');
   }
@@ -137,7 +138,8 @@ export function resolveInspections(intake:Intake, plan:Assembly, outcome:Outcome
       pending:entries.filter(x=>x.status==='unvisited').length,held:entries.filter(x=>x.status==='held').length,
       selected:intake.selected[layer]?.fingerprint??null};
   });
-  const body={edition:plan.edition,canDisplay:outcome.confirmed && rows.every(x=>x.status==='cleared'),
+  const body={edition:plan.edition,
+    canDisplay:!temporary && outcome.confirmed && rows.every(x=>x.status==='cleared'),
     rows,summary,discardedNotes:problems,heldOutside};
   return {...body,digest:createHash('sha256').update(JSON.stringify(body)).digest('hex')};
 }
